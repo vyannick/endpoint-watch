@@ -27,6 +27,7 @@ type Config struct {
 	RecoveryThreshold int                `json:"recovery_threshold"`
 	NotifyOnStart     bool               `json:"notify_on_start"`
 	LogOutputFile     string             `json:"log_output_file"`
+	StatusOutputFile  string             `json:"status_output_file"`
 	DNSServer         string             `json:"dns_server"`
 	Notifications     NotificationConfig `json:"notifications"`
 	Endpoints         []EndpointConfig   `json:"endpoints"`
@@ -104,6 +105,31 @@ type EndpointState struct {
 	ConsecutiveFails int
 	ConsecutiveOKs   int
 	LastErrorMessage string
+}
+
+type StatusFile struct {
+	UpdatedAt time.Time              `json:"updated_at"`
+	Endpoints []EndpointStatusRecord `json:"endpoints"`
+}
+
+type EndpointStatusRecord struct {
+	Name             string    `json:"name"`
+	URL              string    `json:"url"`
+	Status           string    `json:"status"`
+	LastCheckOK      bool      `json:"last_check_ok"`
+	LastStatusCode   int       `json:"last_status_code,omitempty"`
+	LastDuration     string    `json:"last_duration"`
+	LastError        string    `json:"last_error,omitempty"`
+	LastCheckedAt    time.Time `json:"last_checked_at"`
+	ConsecutiveFails int       `json:"consecutive_fails"`
+	ConsecutiveOKs   int       `json:"consecutive_oks"`
+}
+
+type StatusWriter struct {
+	path      string
+	mu        sync.Mutex
+	order     []string
+	endpoints map[string]EndpointStatusRecord
 }
 
 type Notifier interface {
@@ -240,8 +266,10 @@ func main() {
 	defer stop()
 
 	notifier := buildNotifier(cfg.Notifications, cfg.DNSServer)
+	statusWriter := newStatusWriter(cfg.StatusOutputFile, cfg.Endpoints)
 	logEnabledNotifiers(cfg.Notifications)
 	logDNSConfiguration(cfg.DNSServer)
+	logStatusOutputConfiguration(cfg.StatusOutputFile)
 	if cfg.NotifyOnStart {
 		_ = notifier.Notify(ctx, "endpoint-watch started", fmt.Sprintf("Monitoring %d endpoint(s).", len(cfg.Endpoints)), "info")
 	}
@@ -254,7 +282,7 @@ func main() {
 		wg.Add(1)
 		go func(ep EndpointConfig) {
 			defer wg.Done()
-			monitorEndpoint(ctx, ep, cfg, notifier)
+			monitorEndpoint(ctx, ep, cfg, notifier, statusWriter)
 		}(ep)
 	}
 
@@ -388,19 +416,36 @@ func logDNSConfiguration(dnsServer string) {
 	log.Printf("dns server: %s", normalizeDNSServer(dnsServer))
 }
 
-func monitorEndpoint(ctx context.Context, ep EndpointConfig, cfg Config, notifier Notifier) {
+func logStatusOutputConfiguration(path string) {
+	if strings.TrimSpace(path) == "" {
+		log.Println("status output file: disabled")
+		return
+	}
+
+	log.Printf("status output file: %s", path)
+}
+
+func monitorEndpoint(ctx context.Context, ep EndpointConfig, cfg Config, notifier Notifier, statusWriter *StatusWriter) {
 	state := EndpointState{}
 	ticker := time.NewTicker(ep.Interval.Duration)
 	defer ticker.Stop()
 
-	handleCheckResult(ctx, checkEndpoint(ctx, ep, cfg.DNSServer), cfg, notifier, &state)
+	result := checkEndpoint(ctx, ep, cfg.DNSServer)
+	handleCheckResult(ctx, result, cfg, notifier, &state)
+	if statusWriter != nil {
+		statusWriter.Update(result, state)
+	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			handleCheckResult(ctx, checkEndpoint(ctx, ep, cfg.DNSServer), cfg, notifier, &state)
+			result := checkEndpoint(ctx, ep, cfg.DNSServer)
+			handleCheckResult(ctx, result, cfg, notifier, &state)
+			if statusWriter != nil {
+				statusWriter.Update(result, state)
+			}
 		}
 	}
 }
@@ -489,6 +534,94 @@ func normalizeDNSServer(server string) string {
 		return server
 	}
 	return net.JoinHostPort(server, "53")
+}
+
+func newStatusWriter(path string, endpoints []EndpointConfig) *StatusWriter {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+
+	records := make(map[string]EndpointStatusRecord, len(endpoints))
+	for _, ep := range endpoints {
+		records[ep.Name] = EndpointStatusRecord{
+			Name:   ep.Name,
+			URL:    ep.URL,
+			Status: "unknown",
+		}
+	}
+
+	writer := &StatusWriter{
+		path:      path,
+		order:     make([]string, 0, len(endpoints)),
+		endpoints: records,
+	}
+	for _, ep := range endpoints {
+		writer.order = append(writer.order, ep.Name)
+	}
+	if err := writer.writeLocked(); err != nil {
+		log.Printf("status file initialization error: %v", err)
+	}
+	return writer
+}
+
+func (w *StatusWriter) Update(result CheckResult, state EndpointState) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	status := "up"
+	if state.IsDown {
+		status = "down"
+	} else if !result.OK {
+		status = "failing"
+	}
+
+	w.endpoints[result.Endpoint.Name] = EndpointStatusRecord{
+		Name:             result.Endpoint.Name,
+		URL:              result.Endpoint.URL,
+		Status:           status,
+		LastCheckOK:      result.OK,
+		LastStatusCode:   result.StatusCode,
+		LastDuration:     result.Duration.Round(time.Millisecond).String(),
+		LastError:        result.ErrorMessage,
+		LastCheckedAt:    result.CheckedAt,
+		ConsecutiveFails: state.ConsecutiveFails,
+		ConsecutiveOKs:   state.ConsecutiveOKs,
+	}
+
+	if err := w.writeLocked(); err != nil {
+		log.Printf("status file write error: %v", err)
+	}
+}
+
+func (w *StatusWriter) writeLocked() error {
+	dir := filepath.Dir(w.path)
+	if dir != "." && dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+
+	records := make([]EndpointStatusRecord, 0, len(w.order))
+	for _, name := range w.order {
+		record, ok := w.endpoints[name]
+		if ok {
+			records = append(records, record)
+		}
+	}
+
+	payload, err := json.MarshalIndent(StatusFile{
+		UpdatedAt: time.Now(),
+		Endpoints: records,
+	}, "", "  ")
+	if err != nil {
+		return err
+	}
+
+	tempPath := w.path + ".tmp"
+	if err := os.WriteFile(tempPath, payload, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tempPath, w.path)
 }
 
 func handleCheckResult(ctx context.Context, result CheckResult, cfg Config, notifier Notifier, state *EndpointState) {

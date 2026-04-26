@@ -15,6 +15,7 @@ No Docker required. No third-party Go dependencies. Build a single binary and ru
 - Failure threshold to avoid noisy one-off alerts
 - Recovery notification when an endpoint comes back
 - Optional log file output in addition to stdout
+- Optional JSON status file with current endpoint state
 - Optional custom DNS server for checks and notifications
 - Notifications via:
   - generic JSON webhook
@@ -54,6 +55,7 @@ Edit `config.json` and enable at least one notification provider.
   "failure_threshold": 2,
   "recovery_threshold": 1,
   "log_output_file": "logs/endpoint-watch.log",
+  "status_output_file": "status/endpoint-status.json",
   "dns_server": "1.1.1.1:53",
   "notifications": {
     "ntfy": {
@@ -74,6 +76,8 @@ Edit `config.json` and enable at least one notification provider.
 ```
 
 Set `log_output_file` to write logs to a file while still keeping them on stdout. Parent directories are created automatically.
+
+Set `status_output_file` to keep a JSON snapshot of all endpoint states on disk. The file is updated after each check and includes the current status, last check time, last error, and consecutive success/failure counts.
 
 Set `dns_server` to force hostname lookups through a specific resolver for endpoint checks and notification requests. You can use either `1.1.1.1` or `1.1.1.1:53`; port `53` is assumed when omitted.
 
