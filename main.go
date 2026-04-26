@@ -1,0 +1,429 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+type Config struct {
+	CheckInterval     Duration           `json:"check_interval"`
+	RequestTimeout    Duration           `json:"request_timeout"`
+	FailureThreshold  int                `json:"failure_threshold"`
+	RecoveryThreshold int                `json:"recovery_threshold"`
+	NotifyOnStart     bool               `json:"notify_on_start"`
+	Notifications     NotificationConfig `json:"notifications"`
+	Endpoints         []EndpointConfig   `json:"endpoints"`
+}
+
+type EndpointConfig struct {
+	Name                 string            `json:"name"`
+	URL                  string            `json:"url"`
+	Method               string            `json:"method"`
+	Headers              map[string]string `json:"headers"`
+	Body                 string            `json:"body"`
+	ExpectedStatus       int               `json:"expected_status"`
+	ExpectedBodyContains string            `json:"expected_body_contains"`
+	Interval             Duration          `json:"interval"`
+	Timeout              Duration          `json:"timeout"`
+	MaxResponseTime      Duration          `json:"max_response_time"`
+}
+
+type NotificationConfig struct {
+	Webhook WebhookConfig `json:"webhook"`
+	Ntfy    NtfyConfig    `json:"ntfy"`
+	Slack   SlackConfig   `json:"slack"`
+}
+
+type WebhookConfig struct {
+	Enabled bool   `json:"enabled"`
+	URL     string `json:"url"`
+}
+
+type NtfyConfig struct {
+	Enabled     bool   `json:"enabled"`
+	URL         string `json:"url"`
+	AccessToken string `json:"access_token"`
+	Priority    string `json:"priority"`
+	Tags        string `json:"tags"`
+}
+
+type SlackConfig struct {
+	Enabled bool   `json:"enabled"`
+	URL     string `json:"url"`
+}
+
+// Duration wraps time.Duration so JSON values like "30s", "5m", "1h" work.
+type Duration struct {
+	time.Duration
+}
+
+func (d *Duration) UnmarshalJSON(data []byte) error {
+	var raw string
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if raw == "" {
+		return nil
+	}
+	parsed, err := time.ParseDuration(raw)
+	if err != nil {
+		return fmt.Errorf("invalid duration %q: %w", raw, err)
+	}
+	d.Duration = parsed
+	return nil
+}
+
+type CheckResult struct {
+	Endpoint     EndpointConfig
+	OK           bool
+	StatusCode   int
+	Duration     time.Duration
+	ErrorMessage string
+	CheckedAt    time.Time
+}
+
+type EndpointState struct {
+	IsDown           bool
+	ConsecutiveFails int
+	ConsecutiveOKs   int
+	LastErrorMessage string
+}
+
+type Notifier interface {
+	Notify(ctx context.Context, title, message, status string) error
+}
+
+type MultiNotifier struct {
+	notifiers []Notifier
+}
+
+func (m MultiNotifier) Notify(ctx context.Context, title, message, status string) error {
+	if len(m.notifiers) == 0 {
+		log.Printf("notification skipped; no providers enabled: %s - %s", title, message)
+		return nil
+	}
+	var errs []string
+	for _, n := range m.notifiers {
+		if err := n.Notify(ctx, title, message, status); err != nil {
+			errs = append(errs, err.Error())
+		}
+	}
+	if len(errs) > 0 {
+		return errors.New(strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+type WebhookNotifier struct {
+	url    string
+	client *http.Client
+}
+
+func (w WebhookNotifier) Notify(ctx context.Context, title, message, status string) error {
+	payload := map[string]string{
+		"title":   title,
+		"message": message,
+		"status":  status,
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.url, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return doNotificationRequest(w.client, req)
+}
+
+type NtfyNotifier struct {
+	url         string
+	accessToken string
+	priority    string
+	tags        string
+	client      *http.Client
+}
+
+func (n NtfyNotifier) Notify(ctx context.Context, title, message, status string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.url, strings.NewReader(message))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Title", title)
+	if n.accessToken != "" {
+		req.Header.Set("Authorization", "Bearer "+n.accessToken)
+	}
+	if n.priority != "" {
+		req.Header.Set("Priority", n.priority)
+	}
+	if n.tags != "" {
+		req.Header.Set("Tags", n.tags)
+	}
+	return doNotificationRequest(n.client, req)
+}
+
+type SlackNotifier struct {
+	url    string
+	client *http.Client
+}
+
+func (s SlackNotifier) Notify(ctx context.Context, title, message, status string) error {
+	emoji := ":information_source:"
+	if status == "down" {
+		emoji = ":rotating_light:"
+	} else if status == "up" {
+		emoji = ":white_check_mark:"
+	}
+	payload := map[string]string{
+		"text": fmt.Sprintf("%s *%s*\n%s", emoji, title, message),
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.url, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return doNotificationRequest(s.client, req)
+}
+
+func doNotificationRequest(client *http.Client, req *http.Request) error {
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("notification provider returned HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func main() {
+	configPath := flag.String("config", "config.json", "path to JSON configuration file")
+	flag.Parse()
+
+	cfg, err := loadConfig(*configPath)
+	if err != nil {
+		log.Fatalf("failed to load config: %v", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	notifier := buildNotifier(cfg.Notifications)
+	if cfg.NotifyOnStart {
+		_ = notifier.Notify(ctx, "endpoint-watch started", fmt.Sprintf("Monitoring %d endpoint(s).", len(cfg.Endpoints)), "info")
+	}
+
+	log.Printf("endpoint-watch started; monitoring %d endpoint(s)", len(cfg.Endpoints))
+
+	var wg sync.WaitGroup
+	for _, endpoint := range cfg.Endpoints {
+		ep := applyEndpointDefaults(endpoint, cfg)
+		wg.Add(1)
+		go func(ep EndpointConfig) {
+			defer wg.Done()
+			monitorEndpoint(ctx, ep, cfg, notifier)
+		}(ep)
+	}
+
+	<-ctx.Done()
+	log.Println("shutdown requested")
+	wg.Wait()
+	log.Println("endpoint-watch stopped")
+}
+
+func loadConfig(path string) (Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, err
+	}
+	var cfg Config
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return Config{}, err
+	}
+
+	if cfg.CheckInterval.Duration == 0 {
+		cfg.CheckInterval.Duration = 30 * time.Second
+	}
+	if cfg.RequestTimeout.Duration == 0 {
+		cfg.RequestTimeout.Duration = 5 * time.Second
+	}
+	if cfg.FailureThreshold <= 0 {
+		cfg.FailureThreshold = 1
+	}
+	if cfg.RecoveryThreshold <= 0 {
+		cfg.RecoveryThreshold = 1
+	}
+	if len(cfg.Endpoints) == 0 {
+		return Config{}, errors.New("at least one endpoint is required")
+	}
+	for i, ep := range cfg.Endpoints {
+		if strings.TrimSpace(ep.Name) == "" {
+			return Config{}, fmt.Errorf("endpoint at index %d is missing name", i)
+		}
+		if strings.TrimSpace(ep.URL) == "" {
+			return Config{}, fmt.Errorf("endpoint %q is missing url", ep.Name)
+		}
+	}
+	return cfg, nil
+}
+
+func applyEndpointDefaults(ep EndpointConfig, cfg Config) EndpointConfig {
+	if ep.Method == "" {
+		ep.Method = http.MethodGet
+	}
+	ep.Method = strings.ToUpper(ep.Method)
+	if ep.ExpectedStatus == 0 {
+		ep.ExpectedStatus = http.StatusOK
+	}
+	if ep.Interval.Duration == 0 {
+		ep.Interval.Duration = cfg.CheckInterval.Duration
+	}
+	if ep.Timeout.Duration == 0 {
+		ep.Timeout.Duration = cfg.RequestTimeout.Duration
+	}
+	return ep
+}
+
+func buildNotifier(cfg NotificationConfig) MultiNotifier {
+	client := &http.Client{Timeout: 10 * time.Second}
+	var notifiers []Notifier
+	if cfg.Webhook.Enabled && cfg.Webhook.URL != "" {
+		notifiers = append(notifiers, WebhookNotifier{url: cfg.Webhook.URL, client: client})
+	}
+	if cfg.Ntfy.Enabled && cfg.Ntfy.URL != "" {
+		notifiers = append(notifiers, NtfyNotifier{
+			url:         cfg.Ntfy.URL,
+			accessToken: cfg.Ntfy.AccessToken,
+			priority:    cfg.Ntfy.Priority,
+			tags:        cfg.Ntfy.Tags,
+			client:      client,
+		})
+	}
+	if cfg.Slack.Enabled && cfg.Slack.URL != "" {
+		notifiers = append(notifiers, SlackNotifier{url: cfg.Slack.URL, client: client})
+	}
+	return MultiNotifier{notifiers: notifiers}
+}
+
+func monitorEndpoint(ctx context.Context, ep EndpointConfig, cfg Config, notifier Notifier) {
+	state := EndpointState{}
+	ticker := time.NewTicker(ep.Interval.Duration)
+	defer ticker.Stop()
+
+	handleCheckResult(ctx, checkEndpoint(ctx, ep), cfg, notifier, &state)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			handleCheckResult(ctx, checkEndpoint(ctx, ep), cfg, notifier, &state)
+		}
+	}
+}
+
+func checkEndpoint(parent context.Context, ep EndpointConfig) CheckResult {
+	ctx, cancel := context.WithTimeout(parent, ep.Timeout.Duration)
+	defer cancel()
+
+	start := time.Now()
+	result := CheckResult{Endpoint: ep, CheckedAt: start}
+
+	var body io.Reader
+	if ep.Body != "" {
+		body = strings.NewReader(ep.Body)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, ep.Method, ep.URL, body)
+	if err != nil {
+		result.ErrorMessage = fmt.Sprintf("request creation failed: %v", err)
+		return result
+	}
+	for key, value := range ep.Headers {
+		req.Header.Set(key, value)
+	}
+
+	client := &http.Client{Timeout: ep.Timeout.Duration}
+	resp, err := client.Do(req)
+	result.Duration = time.Since(start)
+	if err != nil {
+		result.ErrorMessage = fmt.Sprintf("request failed: %v", err)
+		return result
+	}
+	defer resp.Body.Close()
+
+	result.StatusCode = resp.StatusCode
+	responseBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if readErr != nil {
+		result.ErrorMessage = fmt.Sprintf("response read failed: %v", readErr)
+		return result
+	}
+
+	if resp.StatusCode != ep.ExpectedStatus {
+		result.ErrorMessage = fmt.Sprintf("expected HTTP %d, got HTTP %d", ep.ExpectedStatus, resp.StatusCode)
+		return result
+	}
+	if ep.ExpectedBodyContains != "" && !strings.Contains(string(responseBytes), ep.ExpectedBodyContains) {
+		result.ErrorMessage = fmt.Sprintf("response body did not contain %q", ep.ExpectedBodyContains)
+		return result
+	}
+	if ep.MaxResponseTime.Duration > 0 && result.Duration > ep.MaxResponseTime.Duration {
+		result.ErrorMessage = fmt.Sprintf("response time %s exceeded limit %s", result.Duration.Round(time.Millisecond), ep.MaxResponseTime.Duration)
+		return result
+	}
+
+	result.OK = true
+	return result
+}
+
+func handleCheckResult(ctx context.Context, result CheckResult, cfg Config, notifier Notifier, state *EndpointState) {
+	name := result.Endpoint.Name
+	if result.OK {
+		log.Printf("OK   %-25s status=%d duration=%s", name, result.StatusCode, result.Duration.Round(time.Millisecond))
+		state.ConsecutiveFails = 0
+		state.ConsecutiveOKs++
+		if state.IsDown && state.ConsecutiveOKs >= cfg.RecoveryThreshold {
+			state.IsDown = false
+			title := fmt.Sprintf("%s recovered", name)
+			message := fmt.Sprintf("%s is responding correctly again. Status: HTTP %d. Response time: %s.", result.Endpoint.URL, result.StatusCode, result.Duration.Round(time.Millisecond))
+			if err := notifier.Notify(ctx, title, message, "up"); err != nil {
+				log.Printf("notification error for %s recovery: %v", name, err)
+			}
+		}
+		return
+	}
+
+	log.Printf("FAIL %-25s error=%s", name, result.ErrorMessage)
+	state.ConsecutiveOKs = 0
+	state.ConsecutiveFails++
+	state.LastErrorMessage = result.ErrorMessage
+
+	if !state.IsDown && state.ConsecutiveFails >= cfg.FailureThreshold {
+		state.IsDown = true
+		title := fmt.Sprintf("%s is down", name)
+		message := fmt.Sprintf("%s is not responding correctly after %d consecutive failure(s). Error: %s", result.Endpoint.URL, state.ConsecutiveFails, result.ErrorMessage)
+		if err := notifier.Notify(ctx, title, message, "down"); err != nil {
+			log.Printf("notification error for %s failure: %v", name, err)
+		}
+	}
+}

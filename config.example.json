@@ -1,0 +1,55 @@
+{
+  "check_interval": "30s",
+  "request_timeout": "5s",
+  "failure_threshold": 2,
+  "recovery_threshold": 1,
+  "notify_on_start": true,
+  "notifications": {
+    "webhook": {
+      "enabled": false,
+      "url": "https://example.com/webhook"
+    },
+    "ntfy": {
+      "enabled": false,
+      "url": "https://ntfy.sh/my-topic",
+      "access_token": "tk_change_me",
+      "priority": "4",
+      "tags": "warning"
+    },
+    "slack": {
+      "enabled": false,
+      "url": "https://hooks.slack.com/services/XXX/YYY/ZZZ"
+    }
+  },
+  "endpoints": [
+    {
+      "name": "Homepage",
+      "url": "https://example.com",
+      "method": "GET",
+      "expected_status": 200,
+      "interval": "30s",
+      "timeout": "5s",
+      "max_response_time": "2s"
+    },
+    {
+      "name": "API health",
+      "url": "https://api.example.com/health",
+      "method": "GET",
+      "expected_status": 200,
+      "expected_body_contains": "ok",
+      "interval": "15s",
+      "timeout": "3s"
+    },
+    {
+      "name": "POST health check",
+      "url": "https://api.example.com/health",
+      "method": "POST",
+      "expected_status": 200,
+      "body": "{\"check\":true}",
+      "headers": {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer change-me"
+      }
+    }
+  ]
+}
