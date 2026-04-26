@@ -238,6 +238,7 @@ func main() {
 	defer stop()
 
 	notifier := buildNotifier(cfg.Notifications)
+	logEnabledNotifiers(cfg.Notifications)
 	if cfg.NotifyOnStart {
 		_ = notifier.Notify(ctx, "endpoint-watch started", fmt.Sprintf("Monitoring %d endpoint(s).", len(cfg.Endpoints)), "info")
 	}
@@ -353,6 +354,26 @@ func buildNotifier(cfg NotificationConfig) MultiNotifier {
 		notifiers = append(notifiers, SlackNotifier{url: cfg.Slack.URL, client: client})
 	}
 	return MultiNotifier{notifiers: notifiers}
+}
+
+func logEnabledNotifiers(cfg NotificationConfig) {
+	var enabled []string
+	if cfg.Webhook.Enabled && cfg.Webhook.URL != "" {
+		enabled = append(enabled, "webhook")
+	}
+	if cfg.Ntfy.Enabled && cfg.Ntfy.URL != "" {
+		enabled = append(enabled, "ntfy")
+	}
+	if cfg.Slack.Enabled && cfg.Slack.URL != "" {
+		enabled = append(enabled, "slack")
+	}
+
+	if len(enabled) == 0 {
+		log.Println("enabled notifiers: none")
+		return
+	}
+
+	log.Printf("enabled notifiers: %s", strings.Join(enabled, ", "))
 }
 
 func monitorEndpoint(ctx context.Context, ep EndpointConfig, cfg Config, notifier Notifier) {
