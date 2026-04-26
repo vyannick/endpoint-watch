@@ -14,6 +14,7 @@ No Docker required. No third-party Go dependencies. Build a single binary and ru
 - Optional maximum response-time validation
 - Failure threshold to avoid noisy one-off alerts
 - Recovery notification when an endpoint comes back
+- Optional log file output in addition to stdout
 - Notifications via:
   - generic JSON webhook
   - ntfy
@@ -51,6 +52,7 @@ Edit `config.json` and enable at least one notification provider.
   "request_timeout": "5s",
   "failure_threshold": 2,
   "recovery_threshold": 1,
+  "log_output_file": "logs/endpoint-watch.log",
   "notifications": {
     "ntfy": {
       "enabled": true,
@@ -68,6 +70,8 @@ Edit `config.json` and enable at least one notification provider.
   ]
 }
 ```
+
+Set `log_output_file` to write logs to a file while still keeping them on stdout. Parent directories are created automatically.
 
 For private ntfy topics, set `notifications.ntfy.access_token`. It is sent as an `Authorization: Bearer ...` header on publish requests.
 

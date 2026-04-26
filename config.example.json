@@ -4,6 +4,7 @@
   "failure_threshold": 2,
   "recovery_threshold": 1,
   "notify_on_start": true,
+  "log_output_file": "logs/endpoint-watch.log",
   "notifications": {
     "webhook": {
       "enabled": false,

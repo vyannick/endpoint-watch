@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -24,6 +25,7 @@ type Config struct {
 	FailureThreshold  int                `json:"failure_threshold"`
 	RecoveryThreshold int                `json:"recovery_threshold"`
 	NotifyOnStart     bool               `json:"notify_on_start"`
+	LogOutputFile     string             `json:"log_output_file"`
 	Notifications     NotificationConfig `json:"notifications"`
 	Endpoints         []EndpointConfig   `json:"endpoints"`
 }
@@ -224,6 +226,13 @@ func main() {
 	if err != nil {
 		log.Fatalf("failed to load config: %v", err)
 	}
+	logFile, err := configureLogging(cfg.LogOutputFile)
+	if err != nil {
+		log.Fatalf("failed to configure logging: %v", err)
+	}
+	if logFile != nil {
+		defer logFile.Close()
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -249,6 +258,27 @@ func main() {
 	log.Println("shutdown requested")
 	wg.Wait()
 	log.Println("endpoint-watch stopped")
+}
+
+func configureLogging(path string) (*os.File, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, nil
+	}
+
+	dir := filepath.Dir(path)
+	if dir != "." && dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, err
+		}
+	}
+
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, err
+	}
+
+	log.SetOutput(io.MultiWriter(os.Stdout, file))
+	return file, nil
 }
 
 func loadConfig(path string) (Config, error) {
