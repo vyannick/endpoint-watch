@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -26,6 +27,7 @@ type Config struct {
 	RecoveryThreshold int                `json:"recovery_threshold"`
 	NotifyOnStart     bool               `json:"notify_on_start"`
 	LogOutputFile     string             `json:"log_output_file"`
+	DNSServer         string             `json:"dns_server"`
 	Notifications     NotificationConfig `json:"notifications"`
 	Endpoints         []EndpointConfig   `json:"endpoints"`
 }
@@ -237,8 +239,9 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	notifier := buildNotifier(cfg.Notifications)
+	notifier := buildNotifier(cfg.Notifications, cfg.DNSServer)
 	logEnabledNotifiers(cfg.Notifications)
+	logDNSConfiguration(cfg.DNSServer)
 	if cfg.NotifyOnStart {
 		_ = notifier.Notify(ctx, "endpoint-watch started", fmt.Sprintf("Monitoring %d endpoint(s).", len(cfg.Endpoints)), "info")
 	}
@@ -335,8 +338,8 @@ func applyEndpointDefaults(ep EndpointConfig, cfg Config) EndpointConfig {
 	return ep
 }
 
-func buildNotifier(cfg NotificationConfig) MultiNotifier {
-	client := &http.Client{Timeout: 10 * time.Second}
+func buildNotifier(cfg NotificationConfig, dnsServer string) MultiNotifier {
+	client := newHTTPClient(10*time.Second, dnsServer)
 	var notifiers []Notifier
 	if cfg.Webhook.Enabled && cfg.Webhook.URL != "" {
 		notifiers = append(notifiers, WebhookNotifier{url: cfg.Webhook.URL, client: client})
@@ -376,24 +379,33 @@ func logEnabledNotifiers(cfg NotificationConfig) {
 	log.Printf("enabled notifiers: %s", strings.Join(enabled, ", "))
 }
 
+func logDNSConfiguration(dnsServer string) {
+	if strings.TrimSpace(dnsServer) == "" {
+		log.Println("dns server: system default")
+		return
+	}
+
+	log.Printf("dns server: %s", normalizeDNSServer(dnsServer))
+}
+
 func monitorEndpoint(ctx context.Context, ep EndpointConfig, cfg Config, notifier Notifier) {
 	state := EndpointState{}
 	ticker := time.NewTicker(ep.Interval.Duration)
 	defer ticker.Stop()
 
-	handleCheckResult(ctx, checkEndpoint(ctx, ep), cfg, notifier, &state)
+	handleCheckResult(ctx, checkEndpoint(ctx, ep, cfg.DNSServer), cfg, notifier, &state)
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			handleCheckResult(ctx, checkEndpoint(ctx, ep), cfg, notifier, &state)
+			handleCheckResult(ctx, checkEndpoint(ctx, ep, cfg.DNSServer), cfg, notifier, &state)
 		}
 	}
 }
 
-func checkEndpoint(parent context.Context, ep EndpointConfig) CheckResult {
+func checkEndpoint(parent context.Context, ep EndpointConfig, dnsServer string) CheckResult {
 	ctx, cancel := context.WithTimeout(parent, ep.Timeout.Duration)
 	defer cancel()
 
@@ -414,7 +426,7 @@ func checkEndpoint(parent context.Context, ep EndpointConfig) CheckResult {
 		req.Header.Set(key, value)
 	}
 
-	client := &http.Client{Timeout: ep.Timeout.Duration}
+	client := newHTTPClient(ep.Timeout.Duration, dnsServer)
 	resp, err := client.Do(req)
 	result.Duration = time.Since(start)
 	if err != nil {
@@ -445,6 +457,38 @@ func checkEndpoint(parent context.Context, ep EndpointConfig) CheckResult {
 
 	result.OK = true
 	return result
+}
+
+func newHTTPClient(timeout time.Duration, dnsServer string) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if strings.TrimSpace(dnsServer) != "" {
+		resolverDialer := &net.Dialer{Timeout: timeout}
+		transport.DialContext = (&net.Dialer{
+			Timeout: timeout,
+			Resolver: &net.Resolver{
+				PreferGo: true,
+				Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+					return resolverDialer.DialContext(ctx, network, normalizeDNSServer(dnsServer))
+				},
+			},
+		}).DialContext
+	}
+
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+	}
+}
+
+func normalizeDNSServer(server string) string {
+	server = strings.TrimSpace(server)
+	if server == "" {
+		return ""
+	}
+	if _, _, err := net.SplitHostPort(server); err == nil {
+		return server
+	}
+	return net.JoinHostPort(server, "53")
 }
 
 func handleCheckResult(ctx context.Context, result CheckResult, cfg Config, notifier Notifier, state *EndpointState) {

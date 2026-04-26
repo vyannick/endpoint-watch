@@ -5,6 +5,7 @@
   "recovery_threshold": 1,
   "notify_on_start": true,
   "log_output_file": "logs/endpoint-watch.log",
+  "dns_server": "1.1.1.1:53",
   "notifications": {
     "webhook": {
       "enabled": false,

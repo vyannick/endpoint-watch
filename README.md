@@ -15,6 +15,7 @@ No Docker required. No third-party Go dependencies. Build a single binary and ru
 - Failure threshold to avoid noisy one-off alerts
 - Recovery notification when an endpoint comes back
 - Optional log file output in addition to stdout
+- Optional custom DNS server for checks and notifications
 - Notifications via:
   - generic JSON webhook
   - ntfy
@@ -53,6 +54,7 @@ Edit `config.json` and enable at least one notification provider.
   "failure_threshold": 2,
   "recovery_threshold": 1,
   "log_output_file": "logs/endpoint-watch.log",
+  "dns_server": "1.1.1.1:53",
   "notifications": {
     "ntfy": {
       "enabled": true,
@@ -72,6 +74,8 @@ Edit `config.json` and enable at least one notification provider.
 ```
 
 Set `log_output_file` to write logs to a file while still keeping them on stdout. Parent directories are created automatically.
+
+Set `dns_server` to force hostname lookups through a specific resolver for endpoint checks and notification requests. You can use either `1.1.1.1` or `1.1.1.1:53`; port `53` is assumed when omitted.
 
 For private ntfy topics, set `notifications.ntfy.access_token`. It is sent as an `Authorization: Bearer ...` header on publish requests.
 
