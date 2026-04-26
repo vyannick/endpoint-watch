@@ -1,0 +1,16 @@
+[Unit]
+Description=Endpoint Watch
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=endpoint-watch
+Group=endpoint-watch
+WorkingDirectory=/etc/endpoint-watch
+ExecStart=/usr/local/bin/endpoint-watch -config /etc/endpoint-watch/config.json
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

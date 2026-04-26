@@ -83,7 +83,7 @@ This avoids noisy alerts from a single transient network failure.
 
 ## systemd example
 
-Create `/etc/systemd/system/endpoint-watch.service`:
+Use the included [endpoint-watch.service](/C:/Users/Yannick/Codex/endpoint-watch/endpoint-watch.service) template, or create `/etc/systemd/system/endpoint-watch.service` with:
 
 ```ini
 [Unit]
